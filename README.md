@@ -103,7 +103,7 @@ For replies, Claude Code can choose to call its native `SendMessage` tool with t
 
 Stateless profiles are opt-in. Configure one or more profiles under `[runs.profiles.<name>]` in your local TOML file. When profiles are configured, you may omit `[sessions]` entirely to operate without a Desktop or terminal session.
 
-Each request starts a fresh local Claude CLI process using its existing authentication, without resuming or modifying a CCD conversation. The runner supplies the prompt through standard input and uses `--print`, `--output-format json`, `--no-session-persistence`, and `--permission-prompts none`. See the [Claude Code headless documentation](https://code.claude.com/docs/en/headless) and [CLI reference](https://code.claude.com/docs/en/cli-reference).
+Each request starts a fresh local Claude CLI process using its existing authentication, without resuming or modifying a CCD conversation. Native Windows validation with Claude CLI 2.1.348 (Haiku) confirmed two successful model responses, distinct session IDs, and no persisted conversation transcripts. The runner supplies the prompt through standard input and uses `--print`, `--output-format json`, `--no-session-persistence`, and `--permission-prompts none`. See the [Claude Code headless documentation](https://code.claude.com/docs/en/headless) and [CLI reference](https://code.claude.com/docs/en/cli-reference).
 
 ### Configuration
 
