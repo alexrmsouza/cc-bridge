@@ -1,0 +1,25 @@
+# Copy this file to ../bridge.toml and use --config bridge.toml.
+# Replace the working directory and only enable trusted tools and settings.
+# Set CC_BRIDGE_TOKEN in the environment before starting the bridge.
+
+[server]
+host = '127.0.0.1'
+port = 7432
+
+# Optional: uncomment to also enable stateful messaging.
+# [sessions]
+# allow = ['coordinator']
+
+[runs]
+max_concurrent = 2
+
+[runs.profiles.daily-diary]
+workdir = 'C:\path\to\your\notes'
+model = 'sonnet'
+system_prompt = 'Collect and summarize the requested information from the workspace. Return a concise factual report.'
+tools = ['Read', 'Glob', 'Grep']
+allowed_tools = ['Read', 'Glob', 'Grep']
+permission_mode = 'manual'
+max_turns = 10
+timeout_seconds = 120
+max_output_bytes = 262144

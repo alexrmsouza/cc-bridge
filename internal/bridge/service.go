@@ -67,13 +67,14 @@ type sessionState struct {
 type Service struct {
 	registry registry
 	native   nativeTransport
+	runs     runManager
 	token    string
 	mux      *http.ServeMux
 	mu       sync.Mutex
 	active   map[string]*sessionState
 }
 
-func New(ctx context.Context, reg registry, native nativeTransport, token string) *Service {
+func New(ctx context.Context, reg registry, native nativeTransport, token string, managers ...runManager) *Service {
 	s := &Service{registry: reg, native: native, token: token, mux: http.NewServeMux(), active: make(map[string]*sessionState)}
 	s.mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
 	s.mux.HandleFunc("GET /sessions", s.list)
@@ -82,7 +83,13 @@ func New(ctx context.Context, reg registry, native nativeTransport, token string
 	s.mux.HandleFunc("GET /sessions/{id}/messages", s.messages)
 	s.mux.HandleFunc("GET /sessions/{id}/events", s.stream)
 	s.mux.HandleFunc("POST /sessions/{id}/interrupt", s.interrupt)
-	go s.receive(ctx)
+	if len(managers) > 0 {
+		s.runs = managers[0]
+	}
+	s.registerRuns()
+	if native != nil && reg != nil {
+		go s.receive(ctx)
+	}
 	return s
 }
 
@@ -107,6 +114,10 @@ func publicSession(session sessions.Session) map[string]any {
 	return map[string]any{"id": session.ID, "name": session.Name, "status": session.Status, "pid": session.PID, "version": session.Version, "entrypoint": session.Entrypoint}
 }
 func (s *Service) list(w http.ResponseWriter, r *http.Request) {
+	if s.registry == nil || s.native == nil {
+		writeJSON(w, 200, []map[string]any{})
+		return
+	}
 	all, err := s.registry.List(r.Context())
 	if err != nil {
 		fail(w, 503, "session registry unavailable")
@@ -119,6 +130,10 @@ func (s *Service) list(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, result)
 }
 func (s *Service) resolve(w http.ResponseWriter, r *http.Request) (sessions.Session, bool) {
+	if s.registry == nil || s.native == nil {
+		fail(w, 404, "session unavailable or not allowed")
+		return sessions.Session{}, false
+	}
 	session, err := s.registry.Resolve(r.Context(), r.PathValue("id"))
 	if err != nil {
 		fail(w, 404, "session unavailable or not allowed")

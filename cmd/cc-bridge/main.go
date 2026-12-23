@@ -16,11 +16,13 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/alexrmsouza/cc-bridge/internal/bridge"
+	"github.com/alexrmsouza/cc-bridge/internal/runs"
 	"github.com/alexrmsouza/cc-bridge/internal/sessions"
 	"github.com/alexrmsouza/cc-bridge/internal/transport"
 )
 
 type fileConfig struct {
+	Runs   runs.Config `toml:"runs"`
 	Server struct {
 		Host  string
 		Port  int
@@ -53,8 +55,8 @@ func run() error {
 	allow := flag.String("allow", "", "comma-separated session names or IDs; * allows all")
 	config := flag.String("config", "", "optional TOML configuration file")
 	flag.Parse()
+	var cfg fileConfig
 	if *config != "" {
-		var cfg fileConfig
 		metadata, err := toml.DecodeFile(*config, &cfg)
 		if err != nil {
 			return fmt.Errorf("read config: %w", err)
@@ -101,22 +103,46 @@ func run() error {
 			allowed = append(allowed, v)
 		}
 	}
-	if len(allowed) == 0 {
-		return errors.New("--allow is required; use a session name, ID, or explicit *")
+	if len(allowed) == 0 && len(cfg.Runs.Profiles) == 0 {
+		return errors.New("enable at least one session with --allow or configure a stateless run profile")
+	}
+	resolvedDir, err := filepath.Abs(*configDir)
+	if err != nil {
+		return fmt.Errorf("resolve Claude config directory: %w", err)
+	}
+	*configDir = resolvedDir
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	var manager *runs.Manager
+	if len(cfg.Runs.Profiles) > 0 {
+		cfg.Runs.ConfigDir = resolvedDir
+		manager, err = runs.New(ctx, cfg.Runs)
+		if err != nil {
+			return fmt.Errorf("configure stateless runner: %w", err)
+		}
+		defer manager.Close()
 	}
 	listener, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
-	client, err := transport.New(*configDir)
-	if err != nil {
-		return fmt.Errorf("open bridge inbox: %w", err)
+	var service *bridge.Service
+	if len(allowed) > 0 {
+		client, err := transport.New(*configDir)
+		if err != nil {
+			return fmt.Errorf("open bridge inbox: %w", err)
+		}
+		defer client.Close()
+		registry := sessions.Registry{Dir: *configDir, Allow: allowed}
+		if manager == nil {
+			service = bridge.New(ctx, registry, client, *token)
+		} else {
+			service = bridge.New(ctx, registry, client, *token, manager)
+		}
+	} else {
+		service = bridge.New(ctx, nil, nil, *token, manager)
 	}
-	defer client.Close()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
-	service := bridge.New(ctx, sessions.Registry{Dir: *configDir, Allow: allowed}, client, *token)
 	server := &http.Server{Handler: service, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
