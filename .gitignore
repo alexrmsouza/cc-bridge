@@ -1,0 +1,11 @@
+/cc-bridge
+/cc-bridge.exe
+/dist/
+/coverage.out
+*.test
+*.test.exe
+.env
+.env.*
+
+/bridge.toml
+*.local.toml

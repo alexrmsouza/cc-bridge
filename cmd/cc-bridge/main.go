@@ -1,0 +1,135 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/BurntSushi/toml"
+	"github.com/alexrmsouza/cc-bridge/internal/bridge"
+	"github.com/alexrmsouza/cc-bridge/internal/sessions"
+	"github.com/alexrmsouza/cc-bridge/internal/transport"
+)
+
+type fileConfig struct {
+	Server struct {
+		Host  string
+		Port  int
+		Token string
+	}
+	Sessions struct {
+		Allow     []string
+		ConfigDir string `toml:"config_dir"`
+	}
+}
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	listen := flag.String("listen", "127.0.0.1:7432", "loopback HTTP address")
+	token := flag.String("token", os.Getenv("CC_BRIDGE_TOKEN"), "API bearer token; prefer CC_BRIDGE_TOKEN")
+	defaultDir := os.Getenv("CLAUDE_CONFIG_DIR")
+	if defaultDir == "" {
+		defaultDir = filepath.Join(home, ".claude")
+	}
+	configDir := flag.String("config-dir", defaultDir, "Claude configuration directory")
+	allow := flag.String("allow", "", "comma-separated session names or IDs; * allows all")
+	config := flag.String("config", "", "optional TOML configuration file")
+	flag.Parse()
+	if *config != "" {
+		var cfg fileConfig
+		metadata, err := toml.DecodeFile(*config, &cfg)
+		if err != nil {
+			return fmt.Errorf("read config: %w", err)
+		}
+		if len(metadata.Undecoded()) != 0 {
+			return errors.New("unknown TOML configuration keys")
+		}
+		explicit := map[string]bool{}
+		flag.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
+		if !explicit["listen"] && (cfg.Server.Host != "" || cfg.Server.Port != 0) {
+			host := cfg.Server.Host
+			if host == "" {
+				host = "127.0.0.1"
+			}
+			port := cfg.Server.Port
+			if port == 0 {
+				port = 7432
+			}
+			if port < 1 || port > 65535 {
+				return errors.New("invalid configured port")
+			}
+			*listen = net.JoinHostPort(host, fmt.Sprint(port))
+		}
+		if !explicit["token"] && *token == "" {
+			*token = cfg.Server.Token
+		}
+		if !explicit["allow"] {
+			*allow = strings.Join(cfg.Sessions.Allow, ",")
+		}
+		if !explicit["config-dir"] && cfg.Sessions.ConfigDir != "" {
+			*configDir = cfg.Sessions.ConfigDir
+		}
+	}
+	if len(*token) < 16 {
+		return errors.New("CC_BRIDGE_TOKEN must contain at least 16 characters")
+	}
+	host, _, err := net.SplitHostPort(*listen)
+	if err != nil || (host != "127.0.0.1" && host != "::1") {
+		return errors.New("listen address must be numeric loopback")
+	}
+	var allowed []string
+	for _, name := range strings.Split(*allow, ",") {
+		if v := strings.TrimSpace(name); v != "" {
+			allowed = append(allowed, v)
+		}
+	}
+	if len(allowed) == 0 {
+		return errors.New("--allow is required; use a session name, ID, or explicit *")
+	}
+	listener, err := net.Listen("tcp", *listen)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	client, err := transport.New(*configDir)
+	if err != nil {
+		return fmt.Errorf("open bridge inbox: %w", err)
+	}
+	defer client.Close()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+	service := bridge.New(ctx, sessions.Registry{Dir: *configDir, Allow: allowed}, client, *token)
+	server := &http.Server{Handler: service, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(listener) }()
+	log.Printf("cc-bridge listening on %s", listener.Addr())
+	select {
+	case <-ctx.Done():
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return server.Shutdown(shutdownCtx)
+	case err := <-done:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
+}
