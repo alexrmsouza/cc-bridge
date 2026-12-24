@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -20,6 +21,8 @@ import (
 	"github.com/alexrmsouza/cc-bridge/internal/sessions"
 	"github.com/alexrmsouza/cc-bridge/internal/transport"
 )
+
+const maxProcs = 2
 
 type fileConfig struct {
 	Runs   runs.Config `toml:"runs"`
@@ -41,6 +44,11 @@ func main() {
 }
 
 func run() error {
+	// The bridge mostly waits on I/O. Fewer processors keep fewer allocator
+	// caches and threads resident on machines with many cores.
+	if os.Getenv("GOMAXPROCS") == "" && runtime.NumCPU() > maxProcs {
+		runtime.GOMAXPROCS(maxProcs)
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
