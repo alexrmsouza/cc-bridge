@@ -5,7 +5,7 @@ CC Bridge is a lightweight, local HTTP bridge for Claude Code. It supports two i
 - **Stateful:** Connect to an existing session's cross-session messaging inbox. Keep working in Claude Code Desktop (CCD) or the terminal while an authenticated local client sends instructions to the same session.
 - **Stateless:** Start a fresh, headless Claude Code invocation for a single request through a named execution profile, with no persisted conversation or session to resume.
 
-The bridge requires no separate runtime, container, database, or task queue. Stateless runs launch a Claude CLI process on demand. Stateful messaging uses a Claude session that is already running.
+The bridge requires no separate runtime, container, database, or task queue. To keep resident memory low it runs on two processors unless `GOMAXPROCS` is set. Stateless runs launch a Claude CLI process on demand. Stateful messaging uses a Claude session that is already running.
 
 ## Requirements
 
@@ -38,7 +38,9 @@ Keep that shell open. Use the same token in your local client.
 | `--allow` | Comma-separated permitted session names or IDs. `*` explicitly permits every discovered session. Required when stateless profiles are absent. |
 | `--config` | Optional path to a TOML configuration file. Explicit flags override file settings. |
 | `--config-dir` | Claude Code configuration directory for session discovery and stateless CLI authentication/settings. |
-| `--token` | API bearer token, at least 16 bytes. Prefer the `CC_BRIDGE_TOKEN` environment variable to keep it out of process arguments. |
+| `--token` | Full-access API bearer token, at least 16 bytes. Prefer the `CC_BRIDGE_TOKEN` environment variable to keep it out of process arguments. |
+| `--state-dir` | Directory for the audit log and restart state. Defaults to `cc-bridge` in the user configuration directory (`%AppData%` on Windows). Use one directory per running bridge. |
+| `--transcript` | Expose session transcripts and uncorrelated replies. Off by default. |
 
 Example configuration (`bridge.toml`):
 
@@ -53,11 +55,61 @@ allow = ["coordinator"]
 
 Run `cc-bridge --config bridge.toml` with `CC_BRIDGE_TOKEN` set.
 
+### Clients and scopes
+
+`CC_BRIDGE_TOKEN` keeps working as before: it is a client named `default` with every scope. To give each consumer its own token, declare clients in the configuration file:
+
+```toml
+[clients.dot]
+token_env = "CC_BRIDGE_TOKEN_DOT"   # name must start with CC_BRIDGE_
+scopes = ["read", "send"]
+
+[clients.dashboard]
+token_sha256 = "<64 hex characters>"   # SHA-256 of the token; the file holds no secret
+scopes = ["read"]
+```
+
+| Scope | Allows |
+| --- | --- |
+| `read` | List and inspect sessions, read events and SSE, list profiles and runs. |
+| `send` | Send messages and interrupt sessions. |
+| `run` | Start and cancel stateless runs. |
+
+A client usually needs `read` together with `send` or `run` to see the outcome. A valid token without the required scope gets HTTP 403. To revoke a client, delete its section and restart the bridge; other tokens are unaffected. To migrate from the single token, add the clients, move each consumer to its own token, then stop setting `CC_BRIDGE_TOKEN`, `--token` and `[server].token`.
+
+Generate a token and its digest in PowerShell 7:
+
+```powershell
+$token = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($token))).ToLower()
+```
+
+Scopes separate API clients from each other. They do not protect against other software running under your own user account, which can read the bridge's files and reach Claude's inbox directly.
+
+### State on disk
+
+The state directory is readable only by your user account.
+
+| File | Contents | Bound |
+| --- | --- | --- |
+| `audit.jsonl` | One JSON line per submission, delivery status, reply and run request: time, client, target session, message ID and text. | 5 MiB plus two rotated files. |
+| `requests.jsonl` | Session ID, message ID and a digest of the text, so that replies and retries still match after a restart. | 256 KiB plus one rotated file. |
+| `callback-name` | The random name of the callback address. | 32 characters. |
+
+The audit log holds message and reply text in clear. Run results are not recorded. If a submission cannot be recorded, it is not sent. Configure or disable it with:
+
+```toml
+[audit]
+enabled = true
+max_bytes = 5242880   # 64 KiB to 1 GiB
+backups = 2           # 0 to 20
+```
+
 The listener is restricted to localhost. Keep the token private and do not expose the bridge to a network or configure a public tunnel. Messages can ask the receiving Claude to perform work under its existing permissions.
 
 ## HTTP API
 
-Use `Authorization: Bearer <token>` on API requests. For stateful messaging, supply a session's exact ID returned by `/sessions`. Session selection is constrained by the configured allowlist. For stateless execution, supply a configured name returned by `/profiles`.
+Use `Authorization: Bearer <token>` on API requests, with a token that has the [scope](#clients-and-scopes) for the route. For stateful messaging, supply a session's exact ID returned by `/sessions`. Session selection is constrained by the configured allowlist. For stateless execution, supply a configured name returned by `/profiles`.
 
 | Method and route | Operation |
 | --- | --- |
@@ -65,7 +117,7 @@ Use `Authorization: Bearer <token>` on API requests. For stateful messaging, sup
 | `GET /sessions` | Discover allowed, active sessions. |
 | `GET /sessions/{id}` | Inspect an allowed session. |
 | `POST /sessions/{id}/messages` | Send an instruction. |
-| `GET /sessions/{id}/messages` | Read bounded transcript and callback events. Use `after` to continue incrementally. |
+| `GET /sessions/{id}/messages` | Read bounded events tied to your messages (plus transcript when enabled). Use `after` to continue incrementally. |
 | `GET /sessions/{id}/events` | Subscribe to server-sent events (SSE). |
 | `POST /sessions/{id}/interrupt` | Ask a busy or waiting session to stop its current work. |
 | `GET /profiles` | List configured stateless profiles and their public metadata. |
@@ -83,19 +135,23 @@ Invoke-RestMethod "$base/sessions" -Headers $headers
 
 # Copy the exact session ID returned above.
 $id = '<session-id>'
-$body = @{ message = 'Report your current status.'; message_id = [guid]::NewGuid().ToString() } | ConvertTo-Json
+$body = @{ message = 'Report your current status.' } | ConvertTo-Json
 Invoke-RestMethod "$base/sessions/$id/messages" -Headers $headers -Method Post -ContentType 'application/json' -Body $body
 Invoke-RestMethod "$base/sessions/$id/messages" -Headers $headers
 curl.exe -N -H "Authorization: Bearer $env:CC_BRIDGE_TOKEN" "$base/sessions/$id/events"
 ```
 
-Provide an optional `message_id` for idempotent retries while the ID remains in the bounded in-memory cache (up to 128 recent submissions per session). Always check the returned delivery status and subsequent events before deciding whether to retry.
+The response carries the `message_id`. Supply your own `message_id` to make retries idempotent; the bridge remembers up to 128 recent submissions per session, including across restarts while they remain in `requests.jsonl`. Always check the returned delivery status and subsequent events before deciding whether to retry.
 
 ## Stateful delivery and replies
 
 The bridge discovers the IPC address from Claude Code session metadata and writes a peer message into that session's authenticated named pipe. Successfully writing to the pipe establishes transport acceptance only. Claude Code can hold, refuse, or deliver the message later, depending on the session's inbound policy and current work. The model may process a delivered message between tool calls or begin a new turn if idle.
 
-For replies, Claude Code can choose to call its native `SendMessage` tool with the bridge's callback address. This is not automatic. The bridge attributes callback events to the originating endpoint and reads transcript changes incrementally from the end of the file at first observation. It retains up to 128 events per observed session, with up to 32 observed sessions in memory. Older observations are evicted. A callback or transcript event is evidence of activity. A transcript peer message matching the submission ID is marked `delivered`. To explicitly correlate a native reply, include the request ID in your instruction and ask Claude to begin its SendMessage reply with `cc-bridge-reply:<message_id>` followed by a newline and the answer. The bridge marks a matching reply from the target as `processed` and returns `reply_to`. This means Claude responded to the request; it does not attest completion of external work. Uncorrelated native replies are marked `received`.
+The bridge appends the message ID to every message, with an instruction to answer through `SendMessage` with `cc-bridge-reply:<message_id>` on the first line. Clients do not add it themselves. Answering is still up to Claude. A matching reply is marked `processed` and carries `reply_to`. This means Claude responded to the request; it does not attest completion of external work. A transcript peer message matching the submission ID is reported as `delivered`.
+
+By default, `/messages` and `/events` return only what is tied to a submitted message: submission status, delivery notices and matching replies. Delivery events carry no text. Replies without a matching header are written to the audit log and hidden. With `--transcript` or `transcript = true` under `[sessions]`, clients also get the session transcript and uncorrelated replies (marked `received`). This applies to every client with the `read` scope, and clients with that scope see each other's messages.
+
+The callback address stays the same across restarts, so a reply to an earlier message still arrives and matches. A reply sent while the bridge is stopped is lost unless Claude sends it again. The bridge retains up to 128 events per observed session, with up to 32 sessions in memory. Events are not restored after a restart; sequence numbers keep increasing, so an `after` cursor remains valid.
 
 `/interrupt` sends a high-priority instruction asking the model to stop. This is cooperative and can start another turn if the session becomes idle before it arrives. The native peer inbox exposes no documented hard-cancellation operation. Use the stop button in Claude Code Desktop when immediate cancellation is required.
 
@@ -191,10 +247,34 @@ HTTP 404 indicates an unknown profile or run ID, HTTP 429 indicates exhausted ru
 - An unavailable or closed stateful session is an error. The bridge never creates a replacement session.
 - Check Claude Code's `/status` peer address and version if a session is not discovered. Desktop and CLI may use different named pipe namespaces. Discovery fails closed for unexpected addressing or process domain formats, including unverified macOS versions.
 - Inspect the target's `crossSessionInbound` settings if a pipe write succeeds but the model does not see the message. CCD cannot present the normal terminal approval dialog for held messages; follow Claude Code's documented inbound controls.
-- Transcript and callback events are bounded observations of the session; the bridge does not maintain a durable database of messages.
+- Events are bounded observations of the session. The audit log is a size-limited record, not a queryable message database.
+- "callback address unavailable" at startup means another bridge is using the same state directory.
+- On Linux and macOS the stable callback address has not been verified against a live Claude Code session.
 - A real stateful test requires an active Claude session; a real stateless model response requires working Claude CLI authentication. Desktop authentication alone may not renew the standalone CLI login. Run `claude auth status` to check it, and renew the CLI login when necessary. Automated tests use local subprocesses and do not require a Claude account.
 
-This is an HTTP API. Integrating Dot or exposing MCP tools is future work; access to a local HTTP listener depends on the client runtime.
+## MCP
+
+`cc-bridge-mcp` is a Model Context Protocol server over stdio, built as a separate program:
+
+```powershell
+go build -o cc-bridge-mcp.exe ./cmd/cc-bridge-mcp
+```
+
+The MCP client starts it when needed and it calls the running bridge's HTTP API, so it adds no memory to the bridge and the token's scopes apply.
+
+```json
+{
+  "mcpServers": {
+    "cc-bridge": {
+      "command": "C:\\path\\to\\cc-bridge-mcp.exe",
+      "args": ["--url", "http://127.0.0.1:7432"],
+      "env": { "CC_BRIDGE_TOKEN": "<this client's token>" }
+    }
+  }
+}
+```
+
+Here `CC_BRIDGE_TOKEN` is the token of the client being configured. Tools: `list_sessions`, `get_session`, `send_message`, `get_reply` (optionally waits up to 50 seconds), `read_events`, `interrupt_session`, `list_profiles`, `start_run`, `list_runs`, `get_run`, `cancel_run`. Only numeric loopback addresses are accepted.
 
 ## Measure Windows resource use
 

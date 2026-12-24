@@ -76,7 +76,8 @@ permission_mode = "default"
 max_turns = 1
 timeout_seconds = 60
 """, encoding="utf-8")
-        proc = subprocess.Popen([str(args.exe.resolve()), "--config", str(config), "--config-dir", str(args.config_dir.resolve())],
+        proc = subprocess.Popen([str(args.exe.resolve()), "--config", str(config), "--config-dir", str(args.config_dir.resolve()),
+                                 "--state-dir", str(config.parent / "state")],
                                 env=dict(os.environ, CC_BRIDGE_TOKEN=token), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
         report = {}

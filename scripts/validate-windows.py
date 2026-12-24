@@ -8,6 +8,7 @@ import secrets
 import signal
 import socket
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -26,9 +27,11 @@ class Bridge:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         self.base = f"http://127.0.0.1:{port}"
+        # Keep the test's audit log and callback address apart from a real bridge's.
+        self.state = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.proc = subprocess.Popen(
             [str(self.executable), "--listen", f"127.0.0.1:{port}", "--allow", self.name,
-             "--config-dir", str(self.config)],
+             "--config-dir", str(self.config), "--state-dir", self.state.name, "--transcript"],
             env=dict(os.environ, CC_BRIDGE_TOKEN=self.token),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
@@ -58,6 +61,7 @@ class Bridge:
                 self.proc.wait(5)
         for key in (self.config / "sessions").glob(f"{self.proc.pid}.*.key"):
             key.unlink(missing_ok=True)
+        self.state.cleanup()
         print("Bridge exit:", self.proc.returncode, self.proc.stdout.read().decode(errors="replace").strip(), flush=True)
 
     def api(self, path, body=None, token=None, method=None):

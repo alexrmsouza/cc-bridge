@@ -5,10 +5,25 @@
 [server]
 host = '127.0.0.1'
 port = 7432
+# Audit log and restart state. Defaults to cc-bridge in the user configuration directory.
+# state_dir = 'C:\path\to\cc-bridge-state'
 
 # Optional: uncomment to also enable stateful messaging.
 # [sessions]
 # allow = ['coordinator']
+# transcript = false   # true also exposes the session transcript to clients
+
+# Optional: the audit log is on by default.
+# [audit]
+# enabled = true
+# max_bytes = 5242880
+# backups = 2
+
+# Optional: one token per client, revoked by removing its section.
+# CC_BRIDGE_TOKEN, if set, remains a full-access client.
+# [clients.assistant]
+# token_env = 'CC_BRIDGE_TOKEN_ASSISTANT'
+# scopes = ['read', 'send']   # also: 'run'
 
 [runs]
 max_concurrent = 2
