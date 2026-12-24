@@ -45,6 +45,7 @@ jobs:
           binary=cc-bridge
           if [ "$GOOS" = windows ]; then binary=cc-bridge.exe; fi
           go build -trimpath -ldflags '-s -w' -o "dist/$binary" ./cmd/cc-bridge
+          go build -trimpath -ldflags '-s -w' -o "dist/${binary/cc-bridge/cc-bridge-mcp}" ./cmd/cc-bridge-mcp
       - uses: actions/upload-artifact@v4
         with:
           name: cc-bridge-${{ matrix.goos }}-${{ matrix.arch }}
@@ -68,9 +69,9 @@ jobs:
           for folder in artifacts/cc-bridge-*; do
             name=$(basename "$folder")
             if [[ "$name" == *windows* ]]; then
-              (cd "$folder" && zip "../../release/$name.zip" cc-bridge.exe)
+              (cd "$folder" && zip "../../release/$name.zip" cc-bridge.exe cc-bridge-mcp.exe)
             else
-              (cd "$folder" && chmod +x cc-bridge && tar -czf "../../release/$name.tar.gz" cc-bridge)
+              (cd "$folder" && chmod +x cc-bridge cc-bridge-mcp && tar -czf "../../release/$name.tar.gz" cc-bridge cc-bridge-mcp)
             fi
           done
       - name: Publish tagged release

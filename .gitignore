@@ -1,5 +1,7 @@
 /cc-bridge
 /cc-bridge.exe
+/cc-bridge-mcp
+/cc-bridge-mcp.exe
 /dist/
 /coverage.out
 *.test
