@@ -309,3 +309,9 @@ The test submits two harmless, independent prompts (no tools), checks their sepa
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+### Windows validation: audit, scoped clients, and MCP
+
+On Windows amd64, the source at `4e74d14` passed `go vet ./...`, all eight Go test packages, and both executable builds. A real cold-start/reuse check reached the same Orquestrador session, received a correlated reply, and completed an independent stateless Claude CLI call with no saved transcript. The measured bridge peak was 14.1 MiB in that run, excluding the Claude process.
+
+In a separate matched comparison with 120 localhost read requests per process, the baseline (`42b133b`) peaked at 17.6 MiB and the candidate at 16.0 MiB (15.6 MiB after restart). These are observations for that workload, not worst-case memory bounds. The Windows smoke check also confirmed a stable callback identity after restart, a read-only token denied sending, and discovery of 11 tools over stdio MCP. Delayed reply correlation after restart is covered by the Go tests.
