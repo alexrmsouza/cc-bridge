@@ -25,6 +25,8 @@ import (
 
 const (
 	maxProcs            = 2
+	defaultAuditBytes   = 5 << 20
+	defaultAuditBackups = 2
 )
 
 type fileConfig struct {
@@ -38,6 +40,11 @@ type fileConfig struct {
 	Sessions struct {
 		Allow     []string
 		ConfigDir string `toml:"config_dir"`
+	}
+	Audit struct {
+		Enabled  *bool
+		MaxBytes int64 `toml:"max_bytes"`
+		Backups  *int
 	}
 	Clients map[string]clientConfig
 }
@@ -67,7 +74,7 @@ func run() error {
 	configDir := flag.String("config-dir", defaultDir, "Claude configuration directory")
 	allow := flag.String("allow", "", "comma-separated session names or IDs; * allows all")
 	config := flag.String("config", "", "optional TOML configuration file")
-	stateDir := flag.String("state-dir", "", "directory for restart state (default: cc-bridge in the user configuration directory)")
+	stateDir := flag.String("state-dir", "", "directory for the audit log and restart state (default: cc-bridge in the user configuration directory)")
 	flag.Parse()
 	var cfg fileConfig
 	if *config != "" {
@@ -158,6 +165,19 @@ func run() error {
 	}
 	if err := store.Open(*stateDir); err != nil {
 		return fmt.Errorf("prepare state directory: %w", err)
+	}
+	if cfg.Audit.Enabled == nil || *cfg.Audit.Enabled {
+		maxBytes, backups := int64(defaultAuditBytes), defaultAuditBackups
+		if cfg.Audit.MaxBytes != 0 {
+			maxBytes = cfg.Audit.MaxBytes
+		}
+		if cfg.Audit.Backups != nil {
+			backups = *cfg.Audit.Backups
+		}
+		if maxBytes < 64<<10 || maxBytes > 1<<30 || backups < 0 || backups > 20 {
+			return errors.New("audit max_bytes must be 65536-1073741824 and backups 0-20")
+		}
+		options.Audit = store.NewLog(filepath.Join(*stateDir, "audit.jsonl"), maxBytes, backups)
 	}
 	if len(allowed) > 0 {
 		name, err := store.CallbackName(*stateDir)

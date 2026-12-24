@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 
@@ -83,10 +84,20 @@ func (s *Service) startRun(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "profile and message are required")
 		return
 	}
+	record := auditRecord{Kind: "run", Client: clientName(r), Profile: request.Profile, Text: request.Message}
+	if err := s.record(record); err != nil {
+		log.Printf("cc-bridge: could not record run: %v", err)
+		fail(w, http.StatusInternalServerError, "could not record the run; it was not started")
+		return
+	}
 	result, err := s.runs.Start(request.Profile, request.Message)
 	if err != nil {
 		runError(w, err)
 		return
+	}
+	record.Kind, record.RunID, record.Text = "run_started", result.ID, ""
+	if err := s.record(record); err != nil {
+		log.Printf("cc-bridge: could not record run ID: %v", err)
 	}
 	w.Header().Set("Location", "/runs/"+result.ID)
 	writeJSON(w, http.StatusAccepted, result)

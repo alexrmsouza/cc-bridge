@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"regexp"
@@ -66,12 +67,14 @@ type sessionState struct {
 }
 
 // Options configures a Service. Registry and Native enable session messaging
-// and Runs enables stateless runs.
+// and Runs enables stateless runs. Audit and Journal may be nil.
 type Options struct {
 	Registry registry
 	Native   nativeTransport
 	Runs     runManager
 	Clients  []Client
+	// Audit records what was sent and received.
+	Audit appender
 }
 
 type Service struct {
@@ -79,13 +82,14 @@ type Service struct {
 	native     nativeTransport
 	runs       runManager
 	clients    []Client
+	audit      appender
 	mux        *http.ServeMux
 	mu         sync.Mutex
 	active     map[string]*sessionState
 }
 
 func New(ctx context.Context, options Options) *Service {
-	s := &Service{registry: options.Registry, native: options.Native, runs: options.Runs, clients: options.Clients, mux: http.NewServeMux(), active: make(map[string]*sessionState)}
+	s := &Service{registry: options.Registry, native: options.Native, runs: options.Runs, clients: options.Clients, audit: options.Audit, mux: http.NewServeMux(), active: make(map[string]*sessionState)}
 	s.handle("GET /health", "", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
 	s.handle("GET /sessions", ScopeRead, s.list)
 	s.handle("GET /sessions/{id}", ScopeRead, s.status)
@@ -293,6 +297,14 @@ func (s *Service) deliver(w http.ResponseWriter, r *http.Request, session sessio
 		}
 		delete(state.requests, oldestID)
 	}
+	// Nothing is sent unless it is on record first.
+	record := auditRecord{Kind: "send", Client: clientName(r), SessionID: session.ID, SessionName: session.Name, MessageID: id, Text: text}
+	if err := s.record(record); err != nil {
+		s.mu.Unlock()
+		log.Printf("cc-bridge: could not record submission: %v", err)
+		fail(w, 500, "could not record the message; it was not sent")
+		return
+	}
 	state.ordinal++
 	state.requests[id] = requestState{digest: digest, pending: true, order: state.ordinal}
 	state.append(Event{Type: "submission", MessageID: id, Status: "accepted"})
@@ -302,6 +314,13 @@ func (s *Service) deliver(w http.ResponseWriter, r *http.Request, session sessio
 	defer cancel()
 	// A failed write may have reached the target. Retain the ID to prevent blind retries.
 	err = s.native.Send(ctx, target, id, text, priority)
+	record.Kind, record.Text, record.Status = "send_result", "", "sent"
+	if err != nil {
+		record.Status = "unknown"
+	}
+	if recordErr := s.record(record); recordErr != nil {
+		log.Printf("cc-bridge: could not record delivery status: %v", recordErr)
+	}
 	s.mu.Lock()
 	reqState := state.requests[id]
 	reqState.pending = false
@@ -359,6 +378,7 @@ func (s *Service) sender(incoming transport.Incoming) *sessionState {
 
 func (s *Service) accept(incoming transport.Incoming) {
 	state := s.sender(incoming)
+	record := auditRecord{Kind: "reply", MessageID: incoming.MessageID, Text: incoming.Text, Truncated: incoming.Truncated}
 	if state != nil {
 		s.mu.Lock()
 		event := Event{Type: incoming.Type, MessageID: incoming.MessageID, Text: incoming.Text, Status: incoming.Status, Truncated: incoming.Truncated}
@@ -369,11 +389,18 @@ func (s *Service) accept(incoming transport.Incoming) {
 				replyID := strings.TrimSpace(strings.TrimPrefix(line, replyPrefix))
 				if _, exists := state.requests[replyID]; exists {
 					event.ReplyTo, event.Status, event.Text = replyID, "processed", body
+					record.ReplyTo = replyID
 				}
 			}
 		}
+		record.SessionID, record.SessionName = state.session.ID, state.session.Name
 		state.append(event)
 		s.mu.Unlock()
+	}
+	if incoming.Type == "user" {
+		if err := s.record(record); err != nil {
+			log.Printf("cc-bridge: could not record reply: %v", err)
+		}
 	}
 }
 
