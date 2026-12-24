@@ -103,6 +103,52 @@ func TestNothingIsSentWithoutARecord(t *testing.T) {
 	}
 }
 
+func TestLateReplyCorrelatesAfterRestart(t *testing.T) {
+	journal := store.NewLog(filepath.Join(t.TempDir(), "requests.jsonl"), 1<<20, 1)
+	reg := testRegistry{sessions.Session{ID: testSession, SocketPath: "pipe"}}
+	before, stop := context.WithCancel(context.Background())
+	first := New(before, Options{Registry: reg, Native: &testTransport{in: make(chan transport.Incoming)}, Clients: fullClient, Journal: journal})
+	send(t, first, "survivor")
+	earlier := readEvents(t, first)
+	stop()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	native := &testTransport{in: make(chan transport.Incoming)}
+	second := New(ctx, Options{Registry: reg, Native: native, Clients: fullClient, Journal: journal})
+	time.Sleep(2 * time.Millisecond)
+	// The reply arrives before any client has touched the session again.
+	native.in <- transport.Incoming{Type: "user", From: "uds:pipe", Text: "cc-bridge-reply:survivor\nlate answer"}
+	var events []Event
+	waitFor(t, func() bool { events = readEvents(t, second); return len(events) == 1 })
+	if events[0].ReplyTo != "survivor" || events[0].Text != "late answer" || events[0].Status != "processed" {
+		t.Fatalf("%+v", events[0])
+	}
+	if events[0].Sequence <= earlier[len(earlier)-1].Sequence {
+		t.Fatal("a cursor taken before the restart would miss the reply")
+	}
+	response := call(second, "POST", "/sessions/"+testSession+"/messages", `{"message":"please report","message_id":"survivor"}`, testToken)
+	if response.Code != 200 || len(native.messages) != 0 {
+		t.Fatal("submission was repeated", response.Code, response.Body)
+	}
+	if got := call(second, "POST", "/sessions/"+testSession+"/messages", `{"message":"other","message_id":"survivor"}`, testToken).Code; got != 409 {
+		t.Fatal(got)
+	}
+}
+
+func TestReceiptWithoutSenderAfterRestart(t *testing.T) {
+	journal := store.NewLog(filepath.Join(t.TempDir(), "requests.jsonl"), 1<<20, 1)
+	if err := journal.Append(journalRecord{Session: testSession, ID: "held", Digest: strings.Repeat("0", 64)}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	native := &testTransport{in: make(chan transport.Incoming)}
+	s := New(ctx, Options{Registry: testRegistry{sessions.Session{ID: testSession, SocketPath: "pipe"}}, Native: native, Clients: fullClient, Journal: journal})
+	native.in <- transport.Incoming{Type: "peer_message_status", MessageID: "held", Status: "delivered"}
+	waitFor(t, func() bool { return len(readEvents(t, s)) == 1 })
+}
+
 func TestScopesAndRevocation(t *testing.T) {
 	const reader, sender, runner = "reader-token-123456", "sender-token-123456", "runner-token-123456"
 	options := Options{

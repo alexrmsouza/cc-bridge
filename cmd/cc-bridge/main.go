@@ -27,6 +27,8 @@ const (
 	maxProcs            = 2
 	defaultAuditBytes   = 5 << 20
 	defaultAuditBackups = 2
+	// Around two thousand submissions per file.
+	journalBytes = 256 << 10
 )
 
 type fileConfig struct {
@@ -191,6 +193,7 @@ func run() error {
 		defer client.Close()
 		options.Registry = sessions.Registry{Dir: *configDir, Allow: allowed}
 		options.Native = client
+		options.Journal = store.NewLog(filepath.Join(*stateDir, "requests.jsonl"), journalBytes, 1)
 	}
 	service := bridge.New(ctx, options)
 	server := &http.Server{Handler: service, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}

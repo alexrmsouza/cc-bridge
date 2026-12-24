@@ -75,6 +75,8 @@ type Options struct {
 	Clients  []Client
 	// Audit records what was sent and received.
 	Audit appender
+	// Journal keeps submitted message IDs so replies correlate after a restart.
+	Journal journal
 }
 
 type Service struct {
@@ -83,13 +85,14 @@ type Service struct {
 	runs       runManager
 	clients    []Client
 	audit      appender
+	journal    journal
 	mux        *http.ServeMux
 	mu         sync.Mutex
 	active     map[string]*sessionState
 }
 
 func New(ctx context.Context, options Options) *Service {
-	s := &Service{registry: options.Registry, native: options.Native, runs: options.Runs, clients: options.Clients, audit: options.Audit, mux: http.NewServeMux(), active: make(map[string]*sessionState)}
+	s := &Service{registry: options.Registry, native: options.Native, runs: options.Runs, clients: options.Clients, audit: options.Audit, journal: options.Journal, mux: http.NewServeMux(), active: make(map[string]*sessionState)}
 	s.handle("GET /health", "", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
 	s.handle("GET /sessions", ScopeRead, s.list)
 	s.handle("GET /sessions/{id}", ScopeRead, s.status)
@@ -175,7 +178,10 @@ func (s *Service) stateLocked(session sessions.Session) (*sessionState, error) {
 		}
 		delete(s.active, oldest.session.ID)
 	}
-	state := &sessionState{session: session, offset: transcriptEnd(session), requests: make(map[string]requestState), lastUsed: time.Now()}
+	// Sequences start at the clock so a client's cursor stays valid after a
+	// restart or an eviction.
+	state := &sessionState{session: session, offset: transcriptEnd(session), next: uint64(time.Now().UnixMilli()), requests: make(map[string]requestState), lastUsed: time.Now()}
+	s.restore(state)
 	s.active[session.ID] = state
 	return state, nil
 }
@@ -299,7 +305,7 @@ func (s *Service) deliver(w http.ResponseWriter, r *http.Request, session sessio
 	}
 	// Nothing is sent unless it is on record first.
 	record := auditRecord{Kind: "send", Client: clientName(r), SessionID: session.ID, SessionName: session.Name, MessageID: id, Text: text}
-	if err := s.record(record); err != nil {
+	if err := errors.Join(s.record(record), s.remember(session.ID, id, digest)); err != nil {
 		s.mu.Unlock()
 		log.Printf("cc-bridge: could not record submission: %v", err)
 		fail(w, 500, "could not record the message; it was not sent")
@@ -346,7 +352,7 @@ func (s *Service) receive(ctx context.Context) {
 			if !ok {
 				return
 			}
-			s.accept(incoming)
+			s.accept(ctx, incoming)
 		}
 	}
 }
@@ -355,14 +361,14 @@ func sameAddress(a, b string) bool {
 	return a != "" && (a == b || (runtime.GOOS == "windows" && strings.EqualFold(a, b)))
 }
 
-// sender finds the observed session a callback came from.
-func (s *Service) sender(incoming transport.Incoming) *sessionState {
+// sender finds the observed session a callback came from. After a restart or an
+// eviction it is rediscovered from the registry. The caller holds no lock.
+func (s *Service) sender(ctx context.Context, incoming transport.Incoming) *sessionState {
 	address := strings.TrimPrefix(incoming.From, "uds:")
 	// Some native status receipts lack a sender address. Attribute only a unique,
 	// known submission.
 	receipt := incoming.From == "" && incoming.Type == "peer_message_status" && incoming.MessageID != ""
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	var matched []*sessionState
 	for _, state := range s.active {
 		_, known := state.requests[incoming.MessageID]
@@ -370,14 +376,40 @@ func (s *Service) sender(incoming transport.Incoming) *sessionState {
 			matched = append(matched, state)
 		}
 	}
-	if len(matched) != 1 {
+	s.mu.Unlock()
+	if len(matched) == 1 {
+		return matched[0]
+	}
+	if len(matched) > 1 || (address == "" && !receipt) {
 		return nil
 	}
-	return matched[0]
+	all, err := s.registry.List(ctx)
+	if err != nil {
+		return nil
+	}
+	ids := map[string]bool{}
+	if receipt {
+		ids = s.sessionsFor(incoming.MessageID)
+		if len(ids) != 1 {
+			return nil
+		}
+	}
+	for _, session := range all {
+		if sameAddress(address, session.SocketPath) || ids[session.ID] {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			state, err := s.stateLocked(session)
+			if err != nil {
+				return nil
+			}
+			return state
+		}
+	}
+	return nil
 }
 
-func (s *Service) accept(incoming transport.Incoming) {
-	state := s.sender(incoming)
+func (s *Service) accept(ctx context.Context, incoming transport.Incoming) {
+	state := s.sender(ctx, incoming)
 	record := auditRecord{Kind: "reply", MessageID: incoming.MessageID, Text: incoming.Text, Truncated: incoming.Truncated}
 	if state != nil {
 		s.mu.Lock()
