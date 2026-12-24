@@ -19,6 +19,7 @@ import (
 	"github.com/alexrmsouza/cc-bridge/internal/bridge"
 	"github.com/alexrmsouza/cc-bridge/internal/runs"
 	"github.com/alexrmsouza/cc-bridge/internal/sessions"
+	"github.com/alexrmsouza/cc-bridge/internal/store"
 	"github.com/alexrmsouza/cc-bridge/internal/transport"
 )
 
@@ -27,9 +28,10 @@ const maxProcs = 2
 type fileConfig struct {
 	Runs   runs.Config `toml:"runs"`
 	Server struct {
-		Host  string
-		Port  int
-		Token string
+		Host     string
+		Port     int
+		Token    string
+		StateDir string `toml:"state_dir"`
 	}
 	Sessions struct {
 		Allow     []string
@@ -62,6 +64,7 @@ func run() error {
 	configDir := flag.String("config-dir", defaultDir, "Claude configuration directory")
 	allow := flag.String("allow", "", "comma-separated session names or IDs; * allows all")
 	config := flag.String("config", "", "optional TOML configuration file")
+	stateDir := flag.String("state-dir", "", "directory for restart state (default: cc-bridge in the user configuration directory)")
 	flag.Parse()
 	var cfg fileConfig
 	if *config != "" {
@@ -96,6 +99,9 @@ func run() error {
 		}
 		if !explicit["config-dir"] && cfg.Sessions.ConfigDir != "" {
 			*configDir = cfg.Sessions.ConfigDir
+		}
+		if !explicit["state-dir"] {
+			*stateDir = cfg.Server.StateDir
 		}
 	}
 	if len(*token) < 16 {
@@ -137,7 +143,21 @@ func run() error {
 	defer listener.Close()
 	var service *bridge.Service
 	if len(allowed) > 0 {
-		client, err := transport.New(*configDir)
+		if *stateDir == "" {
+			base, err := os.UserConfigDir()
+			if err != nil {
+				return fmt.Errorf("locate state directory; set --state-dir: %w", err)
+			}
+			*stateDir = filepath.Join(base, "cc-bridge")
+		}
+		if err := store.Open(*stateDir); err != nil {
+			return fmt.Errorf("prepare state directory: %w", err)
+		}
+		name, err := store.CallbackName(*stateDir)
+		if err != nil {
+			return fmt.Errorf("load callback address: %w", err)
+		}
+		client, err := transport.New(*configDir, name)
 		if err != nil {
 			return fmt.Errorf("open bridge inbox: %w", err)
 		}

@@ -23,7 +23,7 @@ func socketDirectory() string {
 	return filepath.Join("/tmp", fmt.Sprintf("cc-socks-%d", os.Getuid()))
 }
 
-func listen(_ string, _ string) (net.Listener, string, func() error, error) {
+func listen(_, name, _ string) (net.Listener, string, func() error, error) {
 	dir := socketDirectory()
 	if err := os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
 		return nil, "", nil, err
@@ -31,7 +31,11 @@ func listen(_ string, _ string) (net.Listener, string, func() error, error) {
 	if err := checkOwned(dir, os.ModeDir); err != nil {
 		return nil, "", nil, err
 	}
-	path := filepath.Join(dir, fmt.Sprintf("%d.sock", os.Getpid()))
+	// Claude Code accepts hexadecimal socket names of up to 16 characters.
+	path := filepath.Join(dir, name[:16]+".sock")
+	if err := removeStaleSocket(path); err != nil {
+		return nil, "", nil, err
+	}
 	listener, err := net.Listen("unix", path)
 	if err != nil {
 		return nil, "", nil, err
@@ -41,6 +45,25 @@ func listen(_ string, _ string) (net.Listener, string, func() error, error) {
 		return nil, "", nil, err
 	}
 	return listener, path, func() error { return nil }, nil
+}
+
+// removeStaleSocket deletes a socket left by a bridge that did not shut down.
+func removeStaleSocket(path string) error {
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err := checkOwned(path, os.ModeSocket); err != nil {
+		return err
+	}
+	conn, err := net.Dial("unix", path)
+	if err == nil {
+		conn.Close()
+		return errors.New("callback address in use; is another bridge using this state directory?")
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		return err
+	}
+	return os.Remove(path)
 }
 
 func validateTarget(_ string, target Target) (string, error) {

@@ -36,11 +36,7 @@ func dial(ctx context.Context, path string) (net.Conn, error) {
 	return winio.DialPipeContext(ctx, path)
 }
 
-func listen(configDir, token string) (net.Listener, string, func() error, error) {
-	name, err := randomHex()
-	if err != nil {
-		return nil, "", nil, err
-	}
+func listen(configDir, name, token string) (net.Listener, string, func() error, error) {
 	path := `\\.\pipe\LOCAL\cc-msg-` + name
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
@@ -49,7 +45,8 @@ func listen(configDir, token string) (net.Listener, string, func() error, error)
 	descriptor := "D:P(A;;GA;;;" + user.User.Sid.String() + ")"
 	listener, err := winio.ListenPipe(path, &winio.PipeConfig{SecurityDescriptor: descriptor})
 	if err != nil {
-		return nil, "", nil, err
+		// Creating the first instance fails while another process serves the name.
+		return nil, "", nil, fmt.Errorf("callback address unavailable (is another bridge using this state directory?): %w", err)
 	}
 	fail := func(err error) (net.Listener, string, func() error, error) {
 		listener.Close()
@@ -72,6 +69,11 @@ func listen(configDir, token string) (net.Listener, string, func() error, error)
 	info, err := os.Lstat(dir)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return fail(errors.New("Claude session directory is not a regular directory"))
+	}
+	// This process now owns the address, so any other key for it was left by an
+	// earlier run that did not shut down.
+	if err := removeStaleKeys(dir, path); err != nil {
+		return fail(err)
 	}
 	keyPath := keyFile(configDir, os.Getpid(), path)
 	file, err := createPeerKey(keyPath, descriptor)
@@ -135,6 +137,27 @@ func validateTarget(configDir string, target Target) (string, error) {
 func keyFile(configDir string, pid int, path string) string {
 	hash := sha256.Sum256([]byte(strings.ToLower(path)))
 	return filepath.Join(configDir, "sessions", fmt.Sprintf("%d.%x.key", pid, hash))
+}
+
+func removeStaleKeys(dir, path string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	suffix := fmt.Sprintf(".%x.key", sha256.Sum256([]byte(strings.ToLower(path))))
+	for _, entry := range entries {
+		pid, found := strings.CutSuffix(entry.Name(), suffix)
+		if !found {
+			continue
+		}
+		if _, err := strconv.Atoi(pid); err != nil {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 func localPIDDomain() (string, error) {

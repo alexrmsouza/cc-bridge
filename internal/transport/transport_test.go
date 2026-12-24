@@ -11,9 +11,11 @@ import (
 	"unicode/utf8"
 )
 
+const testName = "0123456789abcdef0123456789abcdef"
+
 func TestNativeRoundTrip(t *testing.T) {
 	dir := t.TempDir()
-	client, err := New(dir)
+	client, err := New(dir, testName)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +44,7 @@ func TestNativeRoundTrip(t *testing.T) {
 }
 
 func TestClientClose(t *testing.T) {
-	client, err := New(t.TempDir())
+	client, err := New(t.TempDir(), testName)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +78,7 @@ func TestUnauthenticatedCallback(t *testing.T) {
 	if !requiresAuth() {
 		t.Skip("native Unix transport uses socket ownership and permission checks")
 	}
-	client, err := New(t.TempDir())
+	client, err := New(t.TempDir(), testName)
 	if err != nil {
 		t.Fatal(err)
 	}

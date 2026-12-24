@@ -10,11 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 )
+
+var namePattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 const (
 	maxFrameBytes        = 1 << 20
@@ -74,16 +77,21 @@ type message struct {
 	Content string `json:"content"`
 }
 
-func New(configDir string) (*Client, error) {
+// New opens the callback inbox. name is 32 hexadecimal characters that stay the
+// same across restarts, so that replies to earlier messages still arrive.
+func New(configDir, name string) (*Client, error) {
 	if configDir == "" {
 		return nil, errors.New("Claude configuration directory is required")
+	}
+	if !namePattern.MatchString(name) {
+		return nil, errors.New("callback name must be 32 lowercase hexadecimal characters")
 	}
 
 	token, err := randomHex()
 	if err != nil {
 		return nil, err
 	}
-	listener, address, cleanup, err := listen(configDir, token)
+	listener, address, cleanup, err := listen(configDir, name, token)
 	if err != nil {
 		return nil, err
 	}
