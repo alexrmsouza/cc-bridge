@@ -23,7 +23,9 @@ import (
 	"github.com/alexrmsouza/cc-bridge/internal/transport"
 )
 
-const maxProcs = 2
+const (
+	maxProcs            = 2
+)
 
 type fileConfig struct {
 	Runs   runs.Config `toml:"runs"`
@@ -37,6 +39,7 @@ type fileConfig struct {
 		Allow     []string
 		ConfigDir string `toml:"config_dir"`
 	}
+	Clients map[string]clientConfig
 }
 
 func main() {
@@ -104,8 +107,9 @@ func run() error {
 			*stateDir = cfg.Server.StateDir
 		}
 	}
-	if len(*token) < 16 {
-		return errors.New("CC_BRIDGE_TOKEN must contain at least 16 characters")
+	clients, err := apiClients(*token, cfg.Clients, os.Getenv)
+	if err != nil {
+		return err
 	}
 	host, _, err := net.SplitHostPort(*listen)
 	if err != nil || (host != "127.0.0.1" && host != "::1") {
@@ -141,18 +145,21 @@ func run() error {
 		return err
 	}
 	defer listener.Close()
-	var service *bridge.Service
+	options := bridge.Options{Clients: clients}
+	if manager != nil {
+		options.Runs = manager
+	}
+	if *stateDir == "" {
+		base, err := os.UserConfigDir()
+		if err != nil {
+			return fmt.Errorf("locate state directory; set --state-dir: %w", err)
+		}
+		*stateDir = filepath.Join(base, "cc-bridge")
+	}
+	if err := store.Open(*stateDir); err != nil {
+		return fmt.Errorf("prepare state directory: %w", err)
+	}
 	if len(allowed) > 0 {
-		if *stateDir == "" {
-			base, err := os.UserConfigDir()
-			if err != nil {
-				return fmt.Errorf("locate state directory; set --state-dir: %w", err)
-			}
-			*stateDir = filepath.Join(base, "cc-bridge")
-		}
-		if err := store.Open(*stateDir); err != nil {
-			return fmt.Errorf("prepare state directory: %w", err)
-		}
 		name, err := store.CallbackName(*stateDir)
 		if err != nil {
 			return fmt.Errorf("load callback address: %w", err)
@@ -162,15 +169,10 @@ func run() error {
 			return fmt.Errorf("open bridge inbox: %w", err)
 		}
 		defer client.Close()
-		registry := sessions.Registry{Dir: *configDir, Allow: allowed}
-		if manager == nil {
-			service = bridge.New(ctx, registry, client, *token)
-		} else {
-			service = bridge.New(ctx, registry, client, *token, manager)
-		}
-	} else {
-		service = bridge.New(ctx, nil, nil, *token, manager)
+		options.Registry = sessions.Registry{Dir: *configDir, Allow: allowed}
+		options.Native = client
 	}
+	service := bridge.New(ctx, options)
 	server := &http.Server{Handler: service, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 * 1024}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()

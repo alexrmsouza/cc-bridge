@@ -61,7 +61,7 @@ func (m *fakeRunManager) Cancel(id string) (runs.Run, error) {
 
 func TestStatelessRunAPI(t *testing.T) {
 	manager := &fakeRunManager{}
-	service := New(context.Background(), nil, nil, testToken, manager)
+	service := newTest(context.Background(), nil, nil, manager)
 	for _, endpoint := range []struct{ method, path string }{
 		{http.MethodGet, "/profiles"}, {http.MethodGet, "/runs"},
 		{http.MethodPost, "/runs"}, {http.MethodGet, "/runs/run-1"},
@@ -109,7 +109,7 @@ func TestStatelessRunAPI(t *testing.T) {
 
 func TestStatelessInvalidRequests(t *testing.T) {
 	manager := &fakeRunManager{}
-	service := New(context.Background(), nil, nil, testToken, manager)
+	service := newTest(context.Background(), nil, nil, manager)
 	for _, body := range []string{
 		`{"profile":"collect","message":"hello","args":["--resume"]}`,
 		`{"profile":"collect","message":"hello","path":"C:/"}`,
@@ -156,7 +156,7 @@ func TestStatelessInvalidRequests(t *testing.T) {
 }
 
 func TestStatelessDisabled(t *testing.T) {
-	service := New(context.Background(), nil, nil, testToken)
+	service := newTest(context.Background(), nil, nil, nil)
 	for _, path := range []string{"/profiles", "/runs"} {
 		response := call(service, "GET", path, "", testToken)
 		if response.Code != 200 || strings.TrimSpace(response.Body.String()) != "[]" {

@@ -21,11 +21,11 @@ type runManager interface {
 }
 
 func (s *Service) registerRuns() {
-	s.mux.HandleFunc("GET /profiles", s.listProfiles)
-	s.mux.HandleFunc("GET /runs", s.listRuns)
-	s.mux.HandleFunc("POST /runs", s.startRun)
-	s.mux.HandleFunc("GET /runs/{id}", s.getRun)
-	s.mux.HandleFunc("POST /runs/{id}/cancel", s.cancelRun)
+	s.handle("GET /profiles", ScopeRead, s.listProfiles)
+	s.handle("GET /runs", ScopeRead, s.listRuns)
+	s.handle("POST /runs", ScopeRun, s.startRun)
+	s.handle("GET /runs/{id}", ScopeRead, s.getRun)
+	s.handle("POST /runs/{id}/cancel", ScopeRun, s.cancelRun)
 }
 
 func (s *Service) listProfiles(w http.ResponseWriter, _ *http.Request) {

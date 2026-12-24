@@ -337,7 +337,7 @@ func childEnv(configDir string) []string {
 	environment := make([]string, 0, len(os.Environ()))
 	for _, setting := range os.Environ() {
 		name, _, _ := strings.Cut(setting, "=")
-		if strings.EqualFold(name, "CC_BRIDGE_TOKEN") || (configDir != "" && strings.EqualFold(name, "CLAUDE_CONFIG_DIR")) {
+		if strings.HasPrefix(strings.ToUpper(name), "CC_BRIDGE_") || (configDir != "" && strings.EqualFold(name, "CLAUDE_CONFIG_DIR")) {
 			continue
 		}
 		environment = append(environment, setting)

@@ -114,6 +114,7 @@ func TestProfileArguments(t *testing.T) {
 
 func TestRunResultAndEnvironment(t *testing.T) {
 	t.Setenv("CC_BRIDGE_TOKEN", "secret-that-must-not-leak")
+	t.Setenv("CC_BRIDGE_TOKEN_DOT", "another-secret-that-must-not-leak")
 	m := testManager(t, Profile{}, "success")
 	if got := m.Profiles(); len(got) != 1 || got[0].Name != "collect" {
 		t.Fatal(got)

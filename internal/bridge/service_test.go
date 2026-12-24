@@ -3,10 +3,12 @@ package bridge
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -46,6 +48,15 @@ func (t *testTransport) Incoming() <-chan transport.Incoming { return t.in }
 
 const testToken = "test-token-123456789"
 
+func testClient(name, token string, scopes ...Scope) Client {
+	return Client{Name: name, TokenSHA256: sha256.Sum256([]byte(token)), Scopes: scopes}
+}
+
+// newTest builds a service with one full-access client.
+func newTest(ctx context.Context, reg registry, native nativeTransport, manager runManager) *Service {
+	return New(ctx, Options{Registry: reg, Native: native, Runs: manager, Clients: []Client{testClient("default", testToken, Scopes...)}})
+}
+
 func call(s http.Handler, method, path, body, token string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
 	if token != "" {
@@ -59,7 +70,7 @@ func TestAPI(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	native := &testTransport{in: make(chan transport.Incoming, 1)}
-	s := New(ctx, testRegistry{sessions.Session{ID: "test-id", Name: "test", Status: "busy", SocketPath: "test-pipe"}}, native, testToken)
+	s := newTest(ctx, testRegistry{sessions.Session{ID: "test-id", Name: "test", Status: "busy", SocketPath: "test-pipe"}}, native, nil)
 	if got := call(s, "GET", "/sessions", "", "").Code; got != 401 {
 		t.Fatalf("auth status %d", got)
 	}
@@ -111,7 +122,7 @@ func TestConcurrentDuplicate(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	native := &testTransport{in: make(chan transport.Incoming)}
-	s := New(ctx, testRegistry{sessions.Session{ID: "test", Status: "idle"}}, native, testToken)
+	s := newTest(ctx, testRegistry{sessions.Session{ID: "test", Status: "idle"}}, native, nil)
 	var wg sync.WaitGroup
 	for i := 0; i < 24; i++ {
 		wg.Add(1)
@@ -133,15 +144,19 @@ func TestSSE(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	native := &testTransport{in: make(chan transport.Incoming)}
-	service := New(ctx, testRegistry{sessions.Session{ID: "test", Status: "idle"}}, native, testToken)
+	service := newTest(ctx, testRegistry{sessions.Session{ID: "test", Status: "idle"}}, native, nil)
 	if got := call(service, "POST", "/sessions/test/messages", `{"message":"hello","message_id":"stream-id"}`, testToken).Code; got != 202 {
 		t.Fatal(got)
+	}
+	var existing []Event
+	if err := json.Unmarshal(call(service, "GET", "/sessions/test/messages", "", testToken).Body.Bytes(), &existing); err != nil || len(existing) != 2 {
+		t.Fatal(existing, err)
 	}
 	server := httptest.NewServer(service)
 	defer server.Close()
 	streamCtx, stop := context.WithTimeout(ctx, 2*time.Second)
 	defer stop()
-	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, server.URL+"/sessions/test/events?after=1", nil)
+	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, server.URL+"/sessions/test/events?after="+strconv.FormatUint(existing[0].Sequence, 10), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +177,7 @@ func TestSSE(t *testing.T) {
 			if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &event); err != nil {
 				t.Fatal(err)
 			}
-			if event.Sequence != 2 || event.Status != "sent" || event.MessageID != "stream-id" {
+			if event.Sequence != existing[1].Sequence || event.Status != "sent" || event.MessageID != "stream-id" {
 				t.Fatal(event)
 			}
 			return

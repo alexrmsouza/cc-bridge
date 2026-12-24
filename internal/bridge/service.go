@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -59,48 +58,46 @@ type requestState struct {
 type sessionState struct {
 	session  sessions.Session
 	offset   int64
+	ordinal  uint64
 	events   []Event
 	next     uint64
 	requests map[string]requestState
 	lastUsed time.Time
 }
-type Service struct {
-	registry registry
-	native   nativeTransport
-	runs     runManager
-	token    string
-	mux      *http.ServeMux
-	mu       sync.Mutex
-	active   map[string]*sessionState
+
+// Options configures a Service. Registry and Native enable session messaging
+// and Runs enables stateless runs.
+type Options struct {
+	Registry registry
+	Native   nativeTransport
+	Runs     runManager
+	Clients  []Client
 }
 
-func New(ctx context.Context, reg registry, native nativeTransport, token string, managers ...runManager) *Service {
-	s := &Service{registry: reg, native: native, token: token, mux: http.NewServeMux(), active: make(map[string]*sessionState)}
-	s.mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
-	s.mux.HandleFunc("GET /sessions", s.list)
-	s.mux.HandleFunc("GET /sessions/{id}", s.status)
-	s.mux.HandleFunc("POST /sessions/{id}/messages", s.send)
-	s.mux.HandleFunc("GET /sessions/{id}/messages", s.messages)
-	s.mux.HandleFunc("GET /sessions/{id}/events", s.stream)
-	s.mux.HandleFunc("POST /sessions/{id}/interrupt", s.interrupt)
-	if len(managers) > 0 {
-		s.runs = managers[0]
-	}
+type Service struct {
+	registry   registry
+	native     nativeTransport
+	runs       runManager
+	clients    []Client
+	mux        *http.ServeMux
+	mu         sync.Mutex
+	active     map[string]*sessionState
+}
+
+func New(ctx context.Context, options Options) *Service {
+	s := &Service{registry: options.Registry, native: options.Native, runs: options.Runs, clients: options.Clients, mux: http.NewServeMux(), active: make(map[string]*sessionState)}
+	s.handle("GET /health", "", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
+	s.handle("GET /sessions", ScopeRead, s.list)
+	s.handle("GET /sessions/{id}", ScopeRead, s.status)
+	s.handle("POST /sessions/{id}/messages", ScopeSend, s.send)
+	s.handle("GET /sessions/{id}/messages", ScopeRead, s.messages)
+	s.handle("GET /sessions/{id}/events", ScopeRead, s.stream)
+	s.handle("POST /sessions/{id}/interrupt", ScopeSend, s.interrupt)
 	s.registerRuns()
-	if native != nil && reg != nil {
+	if s.native != nil && s.registry != nil {
 		go s.receive(ctx)
 	}
 	return s
-}
-
-func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.token)) != 1 {
-		fail(w, 401, "unauthorized")
-		return
-	}
-	s.mux.ServeHTTP(w, r)
 }
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -296,7 +293,8 @@ func (s *Service) deliver(w http.ResponseWriter, r *http.Request, session sessio
 		}
 		delete(state.requests, oldestID)
 	}
-	state.requests[id] = requestState{digest: digest, pending: true, order: state.next + 1}
+	state.ordinal++
+	state.requests[id] = requestState{digest: digest, pending: true, order: state.ordinal}
 	state.append(Event{Type: "submission", MessageID: id, Status: "accepted"})
 	s.mu.Unlock()
 	target := transport.Target{PID: session.PID, SessionID: session.ID, SocketPath: session.SocketPath, ProcStart: session.ProcStart, PIDDomain: session.PIDDomain}
@@ -329,48 +327,56 @@ func (s *Service) receive(ctx context.Context) {
 			if !ok {
 				return
 			}
-			s.mu.Lock()
-			var matched *sessionState
-			for _, state := range s.active {
-				address := strings.TrimPrefix(incoming.From, "uds:")
-				sameAddress := address != "" && (address == state.session.SocketPath || (runtime.GOOS == "windows" && strings.EqualFold(address, state.session.SocketPath)))
-				if sameAddress {
-					matched = state
-					break
-				}
-			}
-			// Some native status receipts lack a sender address. Attribute only a unique, known submission.
-			if matched == nil && incoming.From == "" && incoming.Type == "peer_message_status" && incoming.MessageID != "" {
-				for _, state := range s.active {
-					if _, ok := state.requests[incoming.MessageID]; ok {
-						if matched != nil {
-							matched = nil
-							break
-						}
-						matched = state
-					}
-				}
-			}
-			if matched != nil {
-				event := Event{Type: incoming.Type, MessageID: incoming.MessageID, Text: incoming.Text, Status: incoming.Status, Truncated: incoming.Truncated}
-				if incoming.Type == "user" {
-					event.Status = "received"
-					const replyPrefix = "cc-bridge-reply:"
-					if line, body, ok := strings.Cut(incoming.Text, "\n"); ok && strings.HasPrefix(line, replyPrefix) {
-						replyID := strings.TrimSpace(strings.TrimPrefix(line, replyPrefix))
-						if _, exists := matched.requests[replyID]; exists {
-							event.ReplyTo = replyID
-							event.Status = "processed"
-							event.Text = body
-						}
-					}
-				}
-				matched.append(event)
-			}
-			s.mu.Unlock()
+			s.accept(incoming)
 		}
 	}
 }
+
+func sameAddress(a, b string) bool {
+	return a != "" && (a == b || (runtime.GOOS == "windows" && strings.EqualFold(a, b)))
+}
+
+// sender finds the observed session a callback came from.
+func (s *Service) sender(incoming transport.Incoming) *sessionState {
+	address := strings.TrimPrefix(incoming.From, "uds:")
+	// Some native status receipts lack a sender address. Attribute only a unique,
+	// known submission.
+	receipt := incoming.From == "" && incoming.Type == "peer_message_status" && incoming.MessageID != ""
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var matched []*sessionState
+	for _, state := range s.active {
+		_, known := state.requests[incoming.MessageID]
+		if sameAddress(address, state.session.SocketPath) || (receipt && known) {
+			matched = append(matched, state)
+		}
+	}
+	if len(matched) != 1 {
+		return nil
+	}
+	return matched[0]
+}
+
+func (s *Service) accept(incoming transport.Incoming) {
+	state := s.sender(incoming)
+	if state != nil {
+		s.mu.Lock()
+		event := Event{Type: incoming.Type, MessageID: incoming.MessageID, Text: incoming.Text, Status: incoming.Status, Truncated: incoming.Truncated}
+		if incoming.Type == "user" {
+			event.Status = "received"
+			const replyPrefix = "cc-bridge-reply:"
+			if line, body, ok := strings.Cut(incoming.Text, "\n"); ok && strings.HasPrefix(line, replyPrefix) {
+				replyID := strings.TrimSpace(strings.TrimPrefix(line, replyPrefix))
+				if _, exists := state.requests[replyID]; exists {
+					event.ReplyTo, event.Status, event.Text = replyID, "processed", body
+				}
+			}
+		}
+		state.append(event)
+		s.mu.Unlock()
+	}
+}
+
 func (s *Service) snapshot(ctx context.Context, session sessions.Session, after uint64) ([]Event, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
