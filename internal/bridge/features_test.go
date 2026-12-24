@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -210,5 +211,45 @@ func TestScopesAndRevocation(t *testing.T) {
 	}
 	if got := call(revoked, "POST", session+"/messages", `{"message":"hello"}`, sender).Code; got != 202 {
 		t.Fatal("revoking one client affected another", got)
+	}
+}
+
+func TestTranscriptHiddenByDefault(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "projects", "slug", testSession+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	native := &testTransport{in: make(chan transport.Incoming)}
+	s := New(ctx, Options{Registry: testRegistry{sessions.Session{ID: testSession, SocketPath: "pipe", TranscriptPath: path}}, Native: native, Clients: fullClient})
+	send(t, s, "private")
+	lines := `{"type":"user","sessionId":"` + testSession + `","message":{"role":"user","content":"SECRET typed by the operator"}}
+{"type":"user","sessionId":"` + testSession + `","origin":{"kind":"peer","body":"SECRET echo","msg_id":"private"},"message":{"role":"user","content":"SECRET echo"}}
+{"type":"assistant","sessionId":"` + testSession + `","message":{"role":"assistant","content":"SECRET reasoning"}}
+`
+	if err := os.WriteFile(path, []byte(lines), 0600); err != nil {
+		t.Fatal(err)
+	}
+	native.in <- transport.Incoming{Type: "user", From: "uds:pipe", Text: "SECRET unsolicited"}
+	native.in <- transport.Incoming{Type: "user", From: "uds:pipe", Text: "cc-bridge-reply:unknown\nSECRET for someone else"}
+	native.in <- transport.Incoming{Type: "user", From: "uds:pipe", Text: "cc-bridge-reply:private\nanswer"}
+	var events []Event
+	waitFor(t, func() bool {
+		events = readEvents(t, s)
+		replied, delivered := false, false
+		for _, event := range events {
+			replied = replied || event.ReplyTo == "private"
+			delivered = delivered || event.Status == "delivered"
+		}
+		return replied && delivered
+	})
+	for _, event := range events {
+		if event.MessageID != "private" && event.ReplyTo != "private" || strings.Contains(event.Text, "SECRET") {
+			t.Fatalf("uncorrelated content exposed: %+v", event)
+		}
 	}
 }

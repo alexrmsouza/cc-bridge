@@ -40,8 +40,9 @@ type fileConfig struct {
 		StateDir string `toml:"state_dir"`
 	}
 	Sessions struct {
-		Allow     []string
-		ConfigDir string `toml:"config_dir"`
+		Allow      []string
+		ConfigDir  string `toml:"config_dir"`
+		Transcript bool
 	}
 	Audit struct {
 		Enabled  *bool
@@ -77,6 +78,7 @@ func run() error {
 	allow := flag.String("allow", "", "comma-separated session names or IDs; * allows all")
 	config := flag.String("config", "", "optional TOML configuration file")
 	stateDir := flag.String("state-dir", "", "directory for the audit log and restart state (default: cc-bridge in the user configuration directory)")
+	transcript := flag.Bool("transcript", false, "expose session transcripts and uncorrelated replies to clients")
 	flag.Parse()
 	var cfg fileConfig
 	if *config != "" {
@@ -114,6 +116,9 @@ func run() error {
 		}
 		if !explicit["state-dir"] {
 			*stateDir = cfg.Server.StateDir
+		}
+		if !explicit["transcript"] {
+			*transcript = cfg.Sessions.Transcript
 		}
 	}
 	clients, err := apiClients(*token, cfg.Clients, os.Getenv)
@@ -154,7 +159,7 @@ func run() error {
 		return err
 	}
 	defer listener.Close()
-	options := bridge.Options{Clients: clients}
+	options := bridge.Options{Clients: clients, Transcript: *transcript}
 	if manager != nil {
 		options.Runs = manager
 	}

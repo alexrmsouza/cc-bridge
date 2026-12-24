@@ -52,9 +52,9 @@ func testClient(name, token string, scopes ...Scope) Client {
 	return Client{Name: name, TokenSHA256: sha256.Sum256([]byte(token)), Scopes: scopes}
 }
 
-// newTest builds a service with one full-access client.
+// newTest builds a service with one full-access client and the transcript on.
 func newTest(ctx context.Context, reg registry, native nativeTransport, manager runManager) *Service {
-	return New(ctx, Options{Registry: reg, Native: native, Runs: manager, Clients: []Client{testClient("default", testToken, Scopes...)}})
+	return New(ctx, Options{Registry: reg, Native: native, Runs: manager, Clients: []Client{testClient("default", testToken, Scopes...)}, Transcript: true})
 }
 
 func call(s http.Handler, method, path, body, token string) *httptest.ResponseRecorder {

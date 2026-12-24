@@ -77,6 +77,9 @@ type Options struct {
 	Audit appender
 	// Journal keeps submitted message IDs so replies correlate after a restart.
 	Journal journal
+	// Transcript exposes session transcript and uncorrelated callbacks. When
+	// false, only events tied to a submitted message are returned.
+	Transcript bool
 }
 
 type Service struct {
@@ -86,13 +89,14 @@ type Service struct {
 	clients    []Client
 	audit      appender
 	journal    journal
+	transcript bool
 	mux        *http.ServeMux
 	mu         sync.Mutex
 	active     map[string]*sessionState
 }
 
 func New(ctx context.Context, options Options) *Service {
-	s := &Service{registry: options.Registry, native: options.Native, runs: options.Runs, clients: options.Clients, audit: options.Audit, journal: options.Journal, mux: http.NewServeMux(), active: make(map[string]*sessionState)}
+	s := &Service{registry: options.Registry, native: options.Native, runs: options.Runs, clients: options.Clients, audit: options.Audit, journal: options.Journal, transcript: options.Transcript, mux: http.NewServeMux(), active: make(map[string]*sessionState)}
 	s.handle("GET /health", "", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, 200, map[string]string{"status": "ok"}) })
 	s.handle("GET /sessions", ScopeRead, s.list)
 	s.handle("GET /sessions/{id}", ScopeRead, s.status)
@@ -414,19 +418,23 @@ func (s *Service) accept(ctx context.Context, incoming transport.Incoming) {
 	if state != nil {
 		s.mu.Lock()
 		event := Event{Type: incoming.Type, MessageID: incoming.MessageID, Text: incoming.Text, Status: incoming.Status, Truncated: incoming.Truncated}
+		_, correlated := state.requests[incoming.MessageID]
 		if incoming.Type == "user" {
 			event.Status = "received"
+			correlated = false
 			const replyPrefix = "cc-bridge-reply:"
 			if line, body, ok := strings.Cut(incoming.Text, "\n"); ok && strings.HasPrefix(line, replyPrefix) {
 				replyID := strings.TrimSpace(strings.TrimPrefix(line, replyPrefix))
 				if _, exists := state.requests[replyID]; exists {
 					event.ReplyTo, event.Status, event.Text = replyID, "processed", body
-					record.ReplyTo = replyID
+					record.ReplyTo, correlated = replyID, true
 				}
 			}
 		}
 		record.SessionID, record.SessionName = state.session.ID, state.session.Name
-		state.append(event)
+		if s.transcript || correlated {
+			state.append(event)
+		}
 		s.mu.Unlock()
 	}
 	if incoming.Type == "user" {
@@ -453,6 +461,12 @@ func (s *Service) snapshot(ctx context.Context, session sessions.Session, after 
 					if _, exists := state.requests[e.MessageID]; exists {
 						status = "delivered"
 					}
+				}
+				if !s.transcript {
+					if status != "delivered" {
+						continue
+					}
+					e.Text = ""
 				}
 				state.append(Event{Type: "transcript_" + e.Type, MessageID: e.MessageID, Text: e.Text, Timestamp: e.Timestamp, Status: status})
 			}
