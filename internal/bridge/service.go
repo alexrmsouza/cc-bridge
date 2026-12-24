@@ -319,7 +319,7 @@ func (s *Service) deliver(w http.ResponseWriter, r *http.Request, session sessio
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	// A failed write may have reached the target. Retain the ID to prevent blind retries.
-	err = s.native.Send(ctx, target, id, text, priority)
+	err = s.native.Send(ctx, target, id, withReplyInstruction(text, id), priority)
 	record.Kind, record.Text, record.Status = "send_result", "", "sent"
 	if err != nil {
 		record.Status = "unknown"

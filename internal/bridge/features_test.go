@@ -103,6 +103,21 @@ func TestNothingIsSentWithoutARecord(t *testing.T) {
 	}
 }
 
+func TestReplyInstructionIsAppended(t *testing.T) {
+	native := &testTransport{in: make(chan transport.Incoming)}
+	s := New(context.Background(), Options{Registry: testRegistry{sessions.Session{ID: testSession}}, Native: native, Clients: fullClient})
+	response := call(s, "POST", "/sessions/"+testSession+"/messages", `{"message":"please report"}`, testToken)
+	var result map[string]string
+	if response.Code != 202 || json.Unmarshal(response.Body.Bytes(), &result) != nil || result["message_id"] == "" {
+		t.Fatal(response.Code, response.Body)
+	}
+	id := result["message_id"]
+	sent := native.messages[0]
+	if !strings.HasPrefix(sent, id+":please report\n") || !strings.Contains(sent, "message_id: "+id) || !strings.HasSuffix(sent, "\ncc-bridge-reply:"+id) {
+		t.Fatal(sent)
+	}
+}
+
 func TestLateReplyCorrelatesAfterRestart(t *testing.T) {
 	journal := store.NewLog(filepath.Join(t.TempDir(), "requests.jsonl"), 1<<20, 1)
 	reg := testRegistry{sessions.Session{ID: testSession, SocketPath: "pipe"}}
